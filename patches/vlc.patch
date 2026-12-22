@@ -1,0 +1,1101 @@
+diff --git a/modules/codec/Makefile.am b/modules/codec/Makefile.am
+index dd04391c1b..cc18056ca9 100644
+--- a/modules/codec/Makefile.am
++++ b/modules/codec/Makefile.am
+@@ -514,6 +514,9 @@ codec_LTLIBRARIES += $(LTLIBomxil) $(LTLIBomxil_vout)
+ EXTRA_LTLIBRARIES += libomxil_plugin.la libomxil_vout_plugin.la
+ if HAVE_ANDROID
+ codec_LTLIBRARIES += libiomx_plugin.la libmediacodec_plugin.la
++libmediacodec_enc_plugin_la_SOURCES = codec/omxil/mediacodec_enc.c
++libmediacodec_enc_plugin_la_LIBADD = -lmediandk $(LIBDL)
++codec_LTLIBRARIES += libmediacodec_enc_plugin.la
+ endif
+ 
+ 
+diff --git a/modules/codec/omxil/mediacodec_enc.c b/modules/codec/omxil/mediacodec_enc.c
+new file mode 100644
+index 0000000000..f72c6835aa
+--- /dev/null
++++ b/modules/codec/omxil/mediacodec_enc.c
+@@ -0,0 +1,528 @@
++/*****************************************************************************
++ * mediacodec_enc.c: H.264 video encoder using the Android NDK MediaCodec API
++ *****************************************************************************
++ * Copyright (C) 2026 AKARIN
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program; if not, write to the Free Software Foundation,
++ * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
++ *****************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include <dlfcn.h>
++#include <media/NdkMediaCodec.h>
++#include <media/NdkMediaFormat.h>
++
++#include <vlc_common.h>
++#include <vlc_plugin.h>
++#include <vlc_codec.h>
++#include <vlc_sout.h>
++
++#define ENC_CFG_PREFIX "sout-mediacodec-"
++
++#define COLOR_FORMAT_PLANAR     19 /* I420 */
++#define COLOR_FORMAT_SEMIPLANAR 21 /* NV12 */
++#define BUFFER_FLAG_KEY_FRAME    1
++#define BUFFER_FLAG_CONFIG       2
++#define BUFFER_FLAG_EOS          4
++
++static int  OpenEncoder( vlc_object_t * );
++static void CloseEncoder( vlc_object_t * );
++
++vlc_module_begin()
++    set_description( N_("H.264 video encoder (Android MediaCodec)") )
++    set_shortname( "MediaCodec encoder" )
++    set_category( CAT_INPUT )
++    set_subcategory( SUBCAT_INPUT_VCODEC )
++    set_capability( "encoder", 50 )
++    add_shortcut( "mediacodec_enc" )
++    add_integer( ENC_CFG_PREFIX "bitrate", 0, N_("Bitrate (kb/s)"),
++                 N_("Target bitrate in kb/s. 0 picks one from the size."), false )
++    set_callbacks( OpenEncoder, CloseEncoder )
++vlc_module_end()
++
++static const char *const ppsz_enc_options[] = { "bitrate", NULL };
++
++struct encoder_sys_t
++{
++    AMediaCodec *codec;
++    int          color_format;
++    int          width, height;
++    int          stride, slice_height;
++    int          bitrate;
++    int          fps;
++    mtime_t      frame_length;
++    mtime_t      last_pts;
++    bool         eos;
++    bool         failed;
++};
++
++/*****************************************************************************
++ * SPS: add the sample aspect ratio (MediaCodec has no way to signal it)
++ *****************************************************************************/
++struct bits { const uint8_t *p; size_t n, pos; bool err; };
++
++static unsigned rd( struct bits *b, unsigned count )
++{
++    unsigned v = 0;
++    while( count-- )
++    {
++        if( b->pos >= b->n ) { b->err = true; return 0; }
++        v = (v << 1) | ((b->p[b->pos >> 3] >> (7 - (b->pos & 7))) & 1);
++        b->pos++;
++    }
++    return v;
++}
++
++static unsigned rd_ue( struct bits *b )
++{
++    unsigned zeros = 0;
++    while( !b->err && rd( b, 1 ) == 0 )
++        if( ++zeros > 31 ) { b->err = true; return 0; }
++    return b->err ? 0 : ((1u << zeros) - 1 + rd( b, zeros ));
++}
++
++static void wr( uint8_t *p, size_t *pos, unsigned count, unsigned v )
++{
++    while( count-- )
++    {
++        if( (v >> count) & 1 )
++            p[*pos >> 3] |= 1 << (7 - (*pos & 7));
++        (*pos)++;
++    }
++}
++
++/* in: one SPS NAL without start code. Returns the new size, 0 if left as is. */
++static size_t SpsSetSar( const uint8_t *in, size_t size, unsigned num, unsigned den,
++                         uint8_t *out, size_t out_max )
++{
++    if( size < 5 || size > 256 || num == 0 || den == 0 || num > 65535 || den > 65535 )
++        return 0;
++
++    uint8_t rbsp[256];
++    size_t n = 0;
++    for( size_t i = 0; i < size; i++ )
++        if( i < 2 || in[i] != 3 || in[i-1] != 0 || in[i-2] != 0 )
++            rbsp[n++] = in[i];
++
++    /* position of the stop bit */
++    while( n > 0 && rbsp[n-1] == 0 ) n--;
++    if( n < 5 ) return 0;
++    size_t stop = n * 8 - 1;
++    while( !((rbsp[stop >> 3] >> (7 - (stop & 7))) & 1) ) stop--;
++
++    struct bits b = { rbsp, stop, 8, false };
++    unsigned profile = rd( &b, 8 );
++    rd( &b, 16 );
++    rd_ue( &b );
++    switch( profile )
++    {
++        case 100: case 110: case 122: case 244: case 44:
++        case 83: case 86: case 118: case 128:
++            if( rd_ue( &b ) == 3 ) rd( &b, 1 );
++            rd_ue( &b ); rd_ue( &b ); rd( &b, 1 );
++            if( rd( &b, 1 ) ) return 0; /* scaling matrices: not expected */
++    }
++    rd_ue( &b );
++    unsigned poc = rd_ue( &b );
++    if( poc == 0 )
++        rd_ue( &b );
++    else if( poc == 1 )
++    {
++        rd( &b, 1 ); rd_ue( &b ); rd_ue( &b );
++        for( unsigned c = rd_ue( &b ); c > 0 && !b.err; c-- ) rd_ue( &b );
++    }
++    rd_ue( &b ); rd( &b, 1 ); rd_ue( &b ); rd_ue( &b );
++    if( !rd( &b, 1 ) ) rd( &b, 1 );
++    rd( &b, 1 );
++    if( rd( &b, 1 ) ) { rd_ue( &b ); rd_ue( &b ); rd_ue( &b ); rd_ue( &b ); }
++    if( b.err ) return 0;
++
++    uint8_t nw[288] = { 0 };
++    size_t w = 0;
++    for( size_t i = 0; i < b.pos; i++ )
++        wr( nw, &w, 1, (rbsp[i >> 3] >> (7 - (i & 7))) & 1 );
++
++    bool vui = rd( &b, 1 );
++    if( vui && rd( &b, 1 ) && rd( &b, 8 ) == 255 )
++        rd( &b, 32 );
++    if( b.err ) return 0;
++
++    wr( nw, &w, 2, 3 );        /* vui present, aspect ratio present */
++    wr( nw, &w, 8, 255 );      /* Extended_SAR */
++    wr( nw, &w, 16, num );
++    wr( nw, &w, 16, den );
++    if( vui )
++        while( b.pos < stop ) wr( nw, &w, 1, rd( &b, 1 ) );
++    else
++        wr( nw, &w, 8, 0 );    /* nothing else in the VUI */
++    wr( nw, &w, 1, 1 );
++    size_t bytes = (w + 7) / 8;
++
++    size_t o = 0;
++    unsigned zeros = 0;
++    for( size_t i = 0; i < bytes; i++ )
++    {
++        if( zeros >= 2 && nw[i] <= 3 )
++        {
++            if( o >= out_max ) return 0;
++            out[o++] = 3;
++            zeros = 0;
++        }
++        if( o >= out_max ) return 0;
++        out[o++] = nw[i];
++        zeros = nw[i] == 0 ? zeros + 1 : 0;
++    }
++    return o;
++}
++
++/* Annex B parameter sets to fmt_out.p_extra */
++static int SetExtra( encoder_t *p_enc, const uint8_t *p, size_t size )
++{
++    uint8_t *extra = malloc( size + 64 );
++    if( !extra ) return VLC_ENOMEM;
++    size_t out = 0;
++
++    for( size_t i = 0; i + 3 < size; )
++    {
++        if( p[i] || p[i+1] || p[i+2] != 1 ) { i++; continue; }
++        size_t start = i + 3, end = start;
++        while( end < size && !( end + 2 < size && p[end] == 0 && p[end+1] == 0 && p[end+2] <= 1 ) )
++            end++;
++        static const uint8_t sc[4] = { 0, 0, 0, 1 };
++        if( out + 4 + (end - start) > size + 64 ) break;
++        memcpy( extra + out, sc, 4 ); out += 4;
++        size_t len = 0;
++        if( (p[start] & 0x1f) == 7 )
++            len = SpsSetSar( p + start, end - start, p_enc->fmt_in.video.i_sar_num,
++                             p_enc->fmt_in.video.i_sar_den, extra + out, size + 64 - out );
++        if( len == 0 )
++        {
++            len = end - start;
++            memcpy( extra + out, p + start, len );
++        }
++        out += len;
++        i = end;
++    }
++    if( out == 0 ) { free( extra ); return VLC_EGENERIC; }
++    free( p_enc->fmt_out.p_extra );
++    p_enc->fmt_out.p_extra = extra;
++    p_enc->fmt_out.i_extra = out;
++    return VLC_SUCCESS;
++}
++
++/*****************************************************************************
++ * MediaCodec helpers
++ *****************************************************************************/
++static AMediaCodec *Start( encoder_sys_t *p_sys, int color_format, bool high )
++{
++    AMediaCodec *codec = AMediaCodec_createEncoderByType( "video/avc" );
++    if( !codec ) return NULL;
++    AMediaFormat *f = AMediaFormat_new();
++    if( !f ) { AMediaCodec_delete( codec ); return NULL; }
++
++    AMediaFormat_setString( f, "mime", "video/avc" );
++    AMediaFormat_setInt32( f, "width", p_sys->width );
++    AMediaFormat_setInt32( f, "height", p_sys->height );
++    AMediaFormat_setInt32( f, "color-format", color_format );
++    AMediaFormat_setInt32( f, "bitrate", p_sys->bitrate );
++    AMediaFormat_setInt32( f, "frame-rate", p_sys->fps );
++    AMediaFormat_setInt32( f, "i-frame-interval", 2 );
++    AMediaFormat_setInt32( f, "max-bframes", 0 );
++    AMediaFormat_setInt32( f, "color-range", 2 );    /* limited */
++    if( p_sys->height >= 720 )
++    {
++        AMediaFormat_setInt32( f, "color-standard", 1 ); /* BT.709 */
++        AMediaFormat_setInt32( f, "color-transfer", 3 ); /* SDR */
++    }
++    if( high )
++    {
++        AMediaFormat_setInt32( f, "profile", 8 );    /* High */
++        AMediaFormat_setInt32( f, "level", 0x1000 ); /* 4.1 */
++    }
++
++    media_status_t st = AMediaCodec_configure( codec, f, NULL, NULL,
++                                               AMEDIACODEC_CONFIGURE_FLAG_ENCODE );
++    AMediaFormat_delete( f );
++    if( st == AMEDIA_OK )
++        st = AMediaCodec_start( codec );
++    if( st != AMEDIA_OK )
++    {
++        AMediaCodec_delete( codec );
++        return NULL;
++    }
++
++    p_sys->stride = p_sys->width;
++    p_sys->slice_height = p_sys->height;
++    /* API 28 */
++    AMediaFormat *(*get_input_format)( AMediaCodec * ) =
++        (AMediaFormat *(*)( AMediaCodec * )) dlsym( RTLD_DEFAULT, "AMediaCodec_getInputFormat" );
++    AMediaFormat *in = get_input_format ? get_input_format( codec ) : NULL;
++    if( in )
++    {
++        int32_t v;
++        if( AMediaFormat_getInt32( in, "stride", &v ) && v >= p_sys->width ) p_sys->stride = v;
++        if( AMediaFormat_getInt32( in, "slice-height", &v ) && v >= p_sys->height ) p_sys->slice_height = v;
++        AMediaFormat_delete( in );
++    }
++    return codec;
++}
++
++static void Stop( AMediaCodec *codec )
++{
++    AMediaCodec_stop( codec );
++    AMediaCodec_delete( codec );
++}
++
++static size_t InputSize( const encoder_sys_t *p_sys )
++{
++    return (size_t)p_sys->stride * p_sys->slice_height
++         + (size_t)p_sys->stride * ((p_sys->height + 1) / 2);
++}
++
++static void CopyPlane( uint8_t *dst, int dst_pitch, const plane_t *src, int width, int lines )
++{
++    for( int y = 0; y < lines && y < src->i_lines; y++ )
++        memcpy( dst + (size_t)y * dst_pitch, src->p_pixels + (size_t)y * src->i_pitch,
++                __MIN( width, src->i_pitch ) );
++}
++
++static bool FillInput( const encoder_sys_t *p_sys, uint8_t *dst, size_t size, const picture_t *pic )
++{
++    if( !dst || size < InputSize( p_sys ) )
++        return false;
++    uint8_t *chroma = dst + (size_t)p_sys->stride * p_sys->slice_height;
++    const int cw = (p_sys->width + 1) / 2, ch = (p_sys->height + 1) / 2;
++    if( !pic ) /* black */
++    {
++        memset( dst, 16, chroma - dst );
++        memset( chroma, 128, InputSize( p_sys ) - (chroma - dst) );
++        return true;
++    }
++    CopyPlane( dst, p_sys->stride, &pic->p[0], p_sys->width, p_sys->height );
++    if( p_sys->color_format == COLOR_FORMAT_SEMIPLANAR )
++        CopyPlane( chroma, p_sys->stride, &pic->p[1], cw * 2, ch );
++    else
++    {
++        CopyPlane( chroma, p_sys->stride / 2, &pic->p[1], cw, ch );
++        CopyPlane( chroma + (size_t)(p_sys->stride / 2) * ((p_sys->slice_height + 1) / 2),
++                   p_sys->stride / 2, &pic->p[2], cw, ch );
++    }
++    return true;
++}
++
++/* The muxer needs the parameter sets before the first picture: encode a few
++ * black pictures with a throwaway codec. */
++static int Probe( encoder_t *p_enc, AMediaCodec *codec )
++{
++    encoder_sys_t *p_sys = p_enc->p_sys;
++    int ret = VLC_EGENERIC, fed = 0;
++    const mtime_t deadline = mdate() + 2 * CLOCK_FREQ;
++
++    while( ret != VLC_SUCCESS && mdate() < deadline )
++    {
++        ssize_t idx = fed < 8 ? AMediaCodec_dequeueInputBuffer( codec, 10000 ) : -1;
++        if( idx >= 0 )
++        {
++            size_t size;
++            uint8_t *buf = AMediaCodec_getInputBuffer( codec, idx, &size );
++            if( !FillInput( p_sys, buf, size, NULL ) )
++            {
++                msg_Err( p_enc, "unexpected input buffer size %zu", size );
++                break;
++            }
++            AMediaCodec_queueInputBuffer( codec, idx, 0, InputSize( p_sys ),
++                                          INT64_C(1000000) * fed / p_sys->fps, 0 );
++            fed++;
++        }
++        AMediaCodecBufferInfo info;
++        ssize_t out = AMediaCodec_dequeueOutputBuffer( codec, &info, 10000 );
++        if( out < 0 )
++        {
++            if( out < AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED ) break;
++            continue;
++        }
++        size_t size;
++        uint8_t *buf = AMediaCodec_getOutputBuffer( codec, out, &size );
++        if( buf && (info.flags & BUFFER_FLAG_CONFIG) && info.size > 0 )
++            ret = SetExtra( p_enc, buf + info.offset, info.size );
++        AMediaCodec_releaseOutputBuffer( codec, out, false );
++    }
++    return ret;
++}
++
++/*****************************************************************************
++ * Encode
++ *****************************************************************************/
++/* 1: got an event, 0: nothing yet, -1: error */
++static int Drain( encoder_t *p_enc, int64_t timeout_us, block_t ***ppp_last )
++{
++    encoder_sys_t *p_sys = p_enc->p_sys;
++    AMediaCodecBufferInfo info;
++    ssize_t out = AMediaCodec_dequeueOutputBuffer( p_sys->codec, &info, timeout_us );
++    if( out == AMEDIACODEC_INFO_TRY_AGAIN_LATER ) return 0;
++    if( out < 0 )
++        return out >= AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED ? 1 : -1;
++
++    size_t size;
++    uint8_t *buf = AMediaCodec_getOutputBuffer( p_sys->codec, out, &size );
++    if( buf && info.size > 0 && !(info.flags & BUFFER_FLAG_CONFIG) )
++    {
++        block_t *p_block = block_Alloc( info.size );
++        if( p_block )
++        {
++            memcpy( p_block->p_buffer, buf + info.offset, info.size );
++            p_block->i_pts = p_block->i_dts = info.presentationTimeUs;
++            p_block->i_length = p_sys->frame_length;
++            p_block->i_flags |= (info.flags & BUFFER_FLAG_KEY_FRAME) ? BLOCK_FLAG_TYPE_I
++                                                                    : BLOCK_FLAG_TYPE_P;
++            **ppp_last = p_block;
++            *ppp_last = &p_block->p_next;
++        }
++    }
++    if( info.flags & BUFFER_FLAG_EOS ) p_sys->eos = true;
++    AMediaCodec_releaseOutputBuffer( p_sys->codec, out, false );
++    return 1;
++}
++
++static block_t *Encode( encoder_t *p_enc, picture_t *p_pic )
++{
++    encoder_sys_t *p_sys = p_enc->p_sys;
++    block_t *p_chain = NULL, **pp_last = &p_chain;
++    if( p_sys->failed || p_sys->eos ) return NULL;
++    /* The deinterlacer repeats the date of the first picture: two pictures
++     * within the same millisecond are not useful to the receiver. */
++    if( p_pic && p_sys->last_pts >= 0 && p_pic->date < p_sys->last_pts + 1000
++     && p_pic->date > p_sys->last_pts - 1000 )
++        return NULL;
++
++    const mtime_t deadline = mdate() + CLOCK_FREQ;
++    ssize_t idx;
++    while( (idx = AMediaCodec_dequeueInputBuffer( p_sys->codec, 5000 )) < 0 )
++    {
++        if( idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER || Drain( p_enc, 5000, &pp_last ) < 0 )
++            goto error;
++        if( mdate() > deadline )
++        {
++            msg_Warn( p_enc, "encoder is stuck, dropping a picture" );
++            return p_chain;
++        }
++    }
++
++    size_t size;
++    uint8_t *buf = AMediaCodec_getInputBuffer( p_sys->codec, idx, &size );
++    if( p_pic )
++    {
++        /* MediaCodec wants strictly increasing dates */
++        mtime_t pts = p_pic->date;
++        if( pts <= p_sys->last_pts ) pts = p_sys->last_pts + 1;
++        p_sys->last_pts = pts;
++        if( !FillInput( p_sys, buf, size, p_pic ) ) goto error;
++        if( AMediaCodec_queueInputBuffer( p_sys->codec, idx, 0, InputSize( p_sys ), pts, 0 ) != AMEDIA_OK )
++            goto error;
++        int ret;
++        while( (ret = Drain( p_enc, 0, &pp_last )) > 0 );
++        if( ret < 0 ) goto error;
++    }
++    else
++    {
++        AMediaCodec_queueInputBuffer( p_sys->codec, idx, 0, 0, p_sys->last_pts + 1, BUFFER_FLAG_EOS );
++        while( !p_sys->eos && mdate() < deadline )
++            if( Drain( p_enc, 20000, &pp_last ) < 0 ) break;
++        p_sys->eos = true;
++    }
++    return p_chain;
++
++error:
++    msg_Err( p_enc, "MediaCodec encoder failed" );
++    p_sys->failed = true;
++    return p_chain;
++}
++
++/*****************************************************************************
++ * Open / Close
++ *****************************************************************************/
++static int OpenEncoder( vlc_object_t *p_this )
++{
++    encoder_t *p_enc = (encoder_t *)p_this;
++    if( p_enc->fmt_out.i_codec != VLC_CODEC_H264 && !p_enc->obj.force )
++        return VLC_EGENERIC;
++
++    const video_format_t *v = &p_enc->fmt_in.video;
++    encoder_sys_t *p_sys = calloc( 1, sizeof(*p_sys) );
++    if( !p_sys ) return VLC_ENOMEM;
++    p_enc->p_sys = p_sys;
++
++    p_sys->width  = (v->i_visible_width  ? v->i_visible_width  : v->i_width)  & ~1;
++    p_sys->height = (v->i_visible_height ? v->i_visible_height : v->i_height) & ~1;
++    unsigned rate = v->i_frame_rate, base = v->i_frame_rate_base;
++    if( !rate || !base ) { rate = 30; base = 1; }
++    p_sys->fps = __MAX( 1, (int)((rate + base / 2) / base) );
++    p_sys->frame_length = CLOCK_FREQ * base / rate;
++    p_sys->last_pts = -1;
++
++    config_ChainParse( p_enc, ENC_CFG_PREFIX, ppsz_enc_options, p_enc->p_cfg );
++    int64_t kbps = var_GetInteger( p_enc, ENC_CFG_PREFIX "bitrate" );
++    if( kbps <= 0 && p_enc->fmt_out.i_bitrate >= 100000 )
++        kbps = p_enc->fmt_out.i_bitrate / 1000;
++    if( kbps <= 0 )
++        kbps = p_sys->height >= 1000 ? 8000 : p_sys->height >= 700 ? 5000 : 2500;
++    p_sys->bitrate = VLC_CLIP( kbps, 200, 40000 ) * 1000;
++
++    static const struct { int color; bool high; } tries[] = {
++        { COLOR_FORMAT_SEMIPLANAR, true }, { COLOR_FORMAT_SEMIPLANAR, false },
++        { COLOR_FORMAT_PLANAR, true }, { COLOR_FORMAT_PLANAR, false },
++    };
++    for( size_t i = 0; i < ARRAY_SIZE(tries) && p_sys->width > 0 && p_sys->height > 0; i++ )
++    {
++        p_sys->color_format = tries[i].color;
++        AMediaCodec *probe = Start( p_sys, tries[i].color, tries[i].high );
++        if( !probe ) continue;
++        int ret = Probe( p_enc, probe );
++        Stop( probe );
++        if( ret != VLC_SUCCESS ) continue;
++        p_sys->codec = Start( p_sys, tries[i].color, tries[i].high );
++        if( p_sys->codec ) break;
++    }
++    if( !p_sys->codec )
++    {
++        msg_Warn( p_enc, "no usable MediaCodec H.264 encoder for %dx%d", p_sys->width, p_sys->height );
++        free( p_enc->fmt_out.p_extra );
++        p_enc->fmt_out.p_extra = NULL;
++        p_enc->fmt_out.i_extra = 0;
++        free( p_sys );
++        return VLC_EGENERIC;
++    }
++
++    p_enc->fmt_in.i_codec = p_sys->color_format == COLOR_FORMAT_SEMIPLANAR ? VLC_CODEC_NV12
++                                                                         : VLC_CODEC_I420;
++    p_enc->fmt_in.video.i_chroma = p_enc->fmt_in.i_codec;
++    p_enc->fmt_out.i_cat = VIDEO_ES;
++    p_enc->fmt_out.i_codec = VLC_CODEC_H264;
++    p_enc->pf_encode_video = Encode;
++    p_enc->pf_encode_audio = NULL;
++    msg_Info( p_enc, "MediaCodec H.264 encoder: %dx%d %d fps, %d kb/s, stride %d/%d",
++              p_sys->width, p_sys->height, p_sys->fps, p_sys->bitrate / 1000,
++              p_sys->stride, p_sys->slice_height );
++    return VLC_SUCCESS;
++}
++
++static void CloseEncoder( vlc_object_t *p_this )
++{
++    encoder_t *p_enc = (encoder_t *)p_this;
++    Stop( p_enc->p_sys->codec );
++    free( p_enc->p_sys );
++}
+diff --git a/modules/stream_out/chromecast/cast.cpp b/modules/stream_out/chromecast/cast.cpp
+index d7afc90236..0abd615a21 100644
+--- a/modules/stream_out/chromecast/cast.cpp
++++ b/modules/stream_out/chromecast/cast.cpp
+@@ -910,6 +910,26 @@ static std::string GetVencVPXOption( sout_stream_t * /* p_stream */,
+     return "venc=vpx{quality-mode=1}";
+ }
+ 
++#ifdef __ANDROID__
++static std::string GetVencMediaCodecOption( sout_stream_t * /* p_stream */,
++                                            const video_format_t *p_vid,
++                                            int i_quality )
++{
++    const bool b_hdres = p_vid == NULL || p_vid->i_height == 0 || p_vid->i_height >= 800;
++    unsigned i_kbps;
++    switch ( i_quality )
++    {
++        case CONVERSION_QUALITY_HIGH:   i_kbps = b_hdres ? 12000 : 6000; break;
++        case CONVERSION_QUALITY_MEDIUM: i_kbps = b_hdres ? 8000 : 5000; break;
++        case CONVERSION_QUALITY_LOW:    i_kbps = b_hdres ? 5000 : 3000; break;
++        default:                        i_kbps = b_hdres ? 4000 : 2500; break;
++    }
++    std::stringstream ssout;
++    ssout << "venc=mediacodec_enc{bitrate=" << i_kbps << "}";
++    return ssout.str();
++}
++#endif
++
+ static std::string GetVencX264Option( sout_stream_t * /* p_stream */,
+                                       const video_format_t *p_vid,
+                                       int i_quality )
+@@ -956,6 +976,9 @@ static struct
+     vlc_fourcc_t fcc;
+     std::string (*get_opt)( sout_stream_t *, const video_format_t *, int);
+ } venc_opt_list[] = {
++#ifdef __ANDROID__
++    { .fcc = VLC_CODEC_H264, .get_opt = GetVencMediaCodecOption },
++#endif
+     { .fcc = VLC_CODEC_H264, .get_opt = GetVencX264Option },
+     { .fcc = VLC_CODEC_VP8,  .get_opt = GetVencVPXOption },
+     { .fcc = VLC_CODEC_H264, .get_opt = NULL },
+diff --git a/modules/video_filter/Makefile.am b/modules/video_filter/Makefile.am
+index f65344d486..8b90f0befb 100644
+--- a/modules/video_filter/Makefile.am
++++ b/modules/video_filter/Makefile.am
+@@ -132,7 +132,7 @@ libdeinterlace_plugin_la_SOURCES = \
+ 	video_filter/deinterlace/algo_basic.c video_filter/deinterlace/algo_basic.h \
+ 	video_filter/deinterlace/algo_x.c video_filter/deinterlace/algo_x.h \
+ 	video_filter/deinterlace/algo_yadif.c video_filter/deinterlace/algo_yadif.h \
+-	video_filter/deinterlace/yadif.h video_filter/deinterlace/yadif_template.h \
++	video_filter/deinterlace/yadif.h \
+ 	video_filter/deinterlace/algo_phosphor.c video_filter/deinterlace/algo_phosphor.h \
+ 	video_filter/deinterlace/algo_ivtc.c video_filter/deinterlace/algo_ivtc.h
+ # inline ASM doesn't build with -O0
+diff --git a/modules/video_filter/deinterlace/yadif.h b/modules/video_filter/deinterlace/yadif.h
+index af16443d08..21a3cb5ab3 100644
+--- a/modules/video_filter/deinterlace/yadif.h
++++ b/modules/video_filter/deinterlace/yadif.h
+@@ -1,118 +1,63 @@
+ /*
+- * Copyright (C) 2006 Michael Niedermayer <michaelni@gmx.at>
+- *
++ * Copyright (C) 2006-2011 Michael Niedermayer <michaelni@gmx.at>
++ *               2010      James Darnley <james.darnley@gmail.com>
++
+  * This file is part of FFmpeg.
+  *
+- * FFmpeg is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2 of the License, or
+- * (at your option) any later version.
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
+  *
+  * FFmpeg is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+- * GNU General Public License for more details.
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
+  *
+- * You should have received a copy of the GNU General Public License along
+- * with FFmpeg; if not, write to the Free Software Foundation, Inc.,
+- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
+-#ifdef HAVE_CONFIG_H
+-#   include "config.h"
+-#endif
+-
+-#include <stdalign.h>
+-
+-#if defined(__GNUC__)
+-# define ATTR_USED __attribute__((used))
+-#else
+-# define ATTR_USED
+-#endif
+-
+-typedef intptr_t x86_reg;
+-typedef struct { uint64_t a, b; } xmm_reg;
+-
+-const ATTR_USED alignas (16) xmm_reg pb_1 = {
+-    0x0101010101010101ULL, 0x0101010101010101ULL
+-};
+-const ATTR_USED alignas (16) xmm_reg pw_1 = {
+-    0x0001000100010001ULL, 0x0001000100010001ULL
+-};
+-
+-#ifdef CAN_COMPILE_SSSE3
+-#if defined(__SSE__) || defined(__GNUC__) || defined(__clang__)
+-// ================ SSSE3 =================
+-#define HAVE_YADIF_SSSE3
+-#define COMPILE_TEMPLATE_SSE 1
+-#define COMPILE_TEMPLATE_SSSE3 1
+-#define VLC_TARGET VLC_SSE
+-#define RENAME(a) a ## _ssse3
+-#include "yadif_template.h"
+-#undef COMPILE_TEMPLATE_SSE
+-#undef COMPILE_TEMPLATE_SSSE3
+-#undef VLC_TARGET
+-#undef RENAME
+-#endif
+-#endif
+-
+-#ifdef CAN_COMPILE_SSE2
+-#if defined(__SSE__) || defined(__GNUC__) || defined(__clang__)
+-// ================= SSE2 =================
+-#define HAVE_YADIF_SSE2
+-#define COMPILE_TEMPLATE_SSE 1
+-#define VLC_TARGET VLC_SSE
+-#define RENAME(a) a ## _sse2
+-#include "yadif_template.h"
+-#undef COMPILE_TEMPLATE_SSE
+-#undef VLC_TARGET
+-#undef RENAME
+-#endif
+-#endif
+-
+-#ifdef CAN_COMPILE_MMX
+-#if defined(__MMX__) || defined(__GNUC__) || defined(__clang__)
+-// ================ MMX =================
+-#define HAVE_YADIF_MMX
+-#define VLC_TARGET VLC_MMX
+-#define RENAME(a) a ## _mmx
+-#include "yadif_template.h"
+-#undef VLC_TARGET
+-#undef RENAME
+-#endif
+-#endif
++/* Taken from FFmpeg's libavfilter/vf_yadif.c (LGPL 2.1+) and adapted to the
++ * line based calls of algo_yadif.c. Replaces the older GPL version. */
+ 
+ #define FFABS abs
+ 
+ #define CHECK(j)\
+-    {   int score = FFABS(cur[mrefs-1+(j)] - cur[prefs-1-(j)])\
++    {   int score = FFABS(cur[mrefs - 1 + (j)] - cur[prefs - 1 - (j)])\
+                   + FFABS(cur[mrefs  +(j)] - cur[prefs  -(j)])\
+-                  + FFABS(cur[mrefs+1+(j)] - cur[prefs+1-(j)]);\
++                  + FFABS(cur[mrefs + 1 + (j)] - cur[prefs + 1 - (j)]);\
+         if (score < spatial_score) {\
+             spatial_score= score;\
+             spatial_pred= (cur[mrefs  +(j)] + cur[prefs  -(j)])>>1;\
+ 
+-#define FILTER \
+-    for (x = 0;  x < w; x++) { \
++/* The is_not_edge argument here controls when the code will enter a branch
++ * which reads up to and including x-3 and x+3. */
++
++#define FILTER(start, end, is_not_edge) \
++    for (x = start;  x < end; x++) { \
+         int c = cur[mrefs]; \
+         int d = (prev2[0] + next2[0])>>1; \
+         int e = cur[prefs]; \
+         int temporal_diff0 = FFABS(prev2[0] - next2[0]); \
+         int temporal_diff1 =(FFABS(prev[mrefs] - c) + FFABS(prev[prefs] - e) )>>1; \
+         int temporal_diff2 =(FFABS(next[mrefs] - c) + FFABS(next[prefs] - e) )>>1; \
+-        int diff = FFMAX3(temporal_diff0>>1, temporal_diff1, temporal_diff2); \
+-        int spatial_pred = (c+e)>>1; \
+-        int spatial_score = FFABS(cur[mrefs-1] - cur[prefs-1]) + FFABS(c-e) \
+-                          + FFABS(cur[mrefs+1] - cur[prefs+1]) - 1; \
++        int diff = FFMAX3(temporal_diff0 >> 1, temporal_diff1, temporal_diff2); \
++        int spatial_pred = (c+e) >> 1; \
+  \
+-        CHECK(-1) CHECK(-2) }} }} \
+-        CHECK( 1) CHECK( 2) }} }} \
++        if (is_not_edge) {\
++            int spatial_score = FFABS(cur[mrefs - 1] - cur[prefs - 1]) + FFABS(c-e) \
++                              + FFABS(cur[mrefs + 1] - cur[prefs + 1]) - 1; \
++            CHECK(-1) CHECK(-2) }} }} \
++            CHECK( 1) CHECK( 2) }} }} \
++        }\
+  \
+-        if (mode < 2) { \
+-            int b = (prev2[2*mrefs] + next2[2*mrefs])>>1; \
+-            int f = (prev2[2*prefs] + next2[2*prefs])>>1; \
+-            int max = FFMAX3(d-e, d-c, FFMIN(b-c, f-e)); \
+-            int min = FFMIN3(d-e, d-c, FFMAX(b-c, f-e)); \
++        if (!(mode&2)) { \
++            int b = (prev2[2 * mrefs] + next2[2 * mrefs])>>1; \
++            int f = (prev2[2 * prefs] + next2[2 * prefs])>>1; \
++            int max = FFMAX3(d - e, d - c, FFMIN(b - c, f - e)); \
++            int min = FFMIN3(d - e, d - c, FFMAX(b - c, f - e)); \
+  \
+             diff = FFMAX3(diff, min, -max); \
+         } \
+@@ -132,22 +77,41 @@ const ATTR_USED alignas (16) xmm_reg pw_1 = {
+         next2++; \
+     }
+ 
+-static void yadif_filter_line_c(uint8_t *dst, uint8_t *prev, uint8_t *cur, uint8_t *next, int w, int prefs, int mrefs, int parity, int mode) {
++static void yadif_filter_line_c(uint8_t *dst1, uint8_t *prev1, uint8_t *cur1, uint8_t *next1,
++                                int w, int prefs, int mrefs, int parity, int mode)
++{
++    uint8_t *dst  = (uint8_t *)dst1;
++    uint8_t *prev = (uint8_t *)prev1;
++    uint8_t *cur  = (uint8_t *)cur1;
++    uint8_t *next = (uint8_t *)next1;
+     int x;
+-    uint8_t *prev2= parity ? prev : cur ;
+-    uint8_t *next2= parity ? cur  : next;
+-    FILTER
++    uint8_t *prev2 = parity ? prev : cur ;
++    uint8_t *next2 = parity ? cur  : next;
++
++    /* The first and last 3 pixels have no room for the spatial check. */
++    const int left = FFMIN(3, w), right = FFMAX(left, w - 3);
++    FILTER(0, left, 0)
++    FILTER(left, right, 1)
++    FILTER(right, w, 0)
+ }
+ 
+-static void yadif_filter_line_c_16bit(uint8_t *dst8, uint8_t *prev8, uint8_t *cur8, uint8_t *next8, int w, int prefs, int mrefs, int parity, int mode) {
+-    uint16_t *dst = (uint16_t *)dst8;
+-    uint16_t *prev = (uint16_t *)prev8;
+-    uint16_t *cur = (uint16_t *)cur8;
+-    uint16_t *next = (uint16_t *)next8;
++static void yadif_filter_line_c_16bit(uint8_t *dst1, uint8_t *prev1, uint8_t *cur1, uint8_t *next1,
++                                      int w, int prefs, int mrefs, int parity, int mode)
++{
++    uint16_t *dst  = (uint16_t *)dst1;
++    uint16_t *prev = (uint16_t *)prev1;
++    uint16_t *cur  = (uint16_t *)cur1;
++    uint16_t *next = (uint16_t *)next1;
+     int x;
+-    uint16_t *prev2= parity ? prev : cur ;
+-    uint16_t *next2= parity ? cur  : next;
++    uint16_t *prev2 = parity ? prev : cur ;
++    uint16_t *next2 = parity ? cur  : next;
++    w /= 2;
+     mrefs /= 2;
+     prefs /= 2;
+-    FILTER
++
++    /* The first and last 3 pixels have no room for the spatial check. */
++    const int left = FFMIN(3, w), right = FFMAX(left, w - 3);
++    FILTER(0, left, 0)
++    FILTER(left, right, 1)
++    FILTER(right, w, 0)
+ }
+diff --git a/modules/video_filter/deinterlace/yadif_template.h b/modules/video_filter/deinterlace/yadif_template.h
+deleted file mode 100644
+index df4897db35..0000000000
+--- a/modules/video_filter/deinterlace/yadif_template.h
++++ /dev/null
+@@ -1,282 +0,0 @@
+-/*
+- * Copyright (C) 2006 Michael Niedermayer <michaelni@gmx.at>
+- *
+- * This file is part of FFmpeg.
+- *
+- * FFmpeg is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2 of the License, or
+- * (at your option) any later version.
+- *
+- * FFmpeg is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+- * GNU General Public License for more details.
+- *
+- * You should have received a copy of the GNU General Public License along
+- * with FFmpeg; if not, write to the Free Software Foundation, Inc.,
+- * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+- */
+-
+-/* For some reason clang doens't like that %%rip macro */
+-
+-#if defined(__x86_64__) && !defined(__APPLE__)
+-#define MANGLE(a) "" #a "(%%rip)"
+-#define MANGLEVARIABLES [mode] "g"(mode),
+-#else
+-#define MANGLE(a) "" "%["#a"]"
+-#define MANGLEVARIABLES [pw_1] "m"(pw_1),\
+-             [pb_1] "m"(pb_1),\
+-             [mode] "g"(mode),
+-#endif
+-
+-#ifdef COMPILE_TEMPLATE_SSE
+-#define REGMM "xmm"
+-#define MM "%%"REGMM
+-#define MOV  "movq"
+-#define MOVQ "movdqa"
+-#define MOVQU "movdqu"
+-#define STEP 8
+-#define LOAD(mem,dst) \
+-            MOV"       "mem", "dst" \n\t"\
+-            "punpcklbw "MM"7, "dst" \n\t"
+-#define PSRL1(reg) "psrldq $1, "reg" \n\t"
+-#define PSRL2(reg) "psrldq $2, "reg" \n\t"
+-#define PSHUF(src,dst) "movdqa "dst", "src" \n\t"\
+-                       "psrldq $2, "src"     \n\t"
+-#else
+-#define REGMM "mm"
+-#define MM "%%"REGMM
+-#define MOV  "movd"
+-#define MOVQ "movq"
+-#define MOVQU "movq"
+-#define STEP 4
+-#define LOAD(mem,dst) \
+-            MOV"       "mem", "dst" \n\t"\
+-            "punpcklbw "MM"7, "dst" \n\t"
+-#define PSRL1(reg) "psrlq $8, "reg" \n\t"
+-#define PSRL2(reg) "psrlq $16, "reg" \n\t"
+-#define PSHUF(src,dst) "pshufw $9, "dst", "src" \n\t"
+-#endif
+-
+-#ifdef COMPILE_TEMPLATE_SSSE3
+-#define PABS(tmp,dst) \
+-            "pabsw     "dst", "dst" \n\t"
+-#else
+-#define PABS(tmp,dst) \
+-            "pxor     "tmp", "tmp" \n\t"\
+-            "psubw    "dst", "tmp" \n\t"\
+-            "pmaxsw   "tmp", "dst" \n\t"
+-#endif
+-
+-
+-#define CHECK(pj,mj) \
+-            MOVQU" "#pj"(%[cur],%[mrefs]), "MM"2 \n\t" /* cur[x-refs-1+j] */\
+-            MOVQU" "#mj"(%[cur],%[prefs]), "MM"3 \n\t" /* cur[x+refs-1-j] */\
+-            MOVQ"      "MM"2, "MM"4 \n\t"\
+-            MOVQ"      "MM"2, "MM"5 \n\t"\
+-            "pxor      "MM"3, "MM"4 \n\t"\
+-            "pavgb     "MM"3, "MM"5 \n\t"\
+-            "pand      "MANGLE(pb_1)", "MM"4 \n\t"\
+-            "psubusb   "MM"4, "MM"5 \n\t"\
+-            PSRL1(MM"5")                 \
+-            "punpcklbw "MM"7, "MM"5 \n\t" /* (cur[x-refs+j] + cur[x+refs-j])>>1 */\
+-            MOVQ"      "MM"2, "MM"4 \n\t"\
+-            "psubusb   "MM"3, "MM"2 \n\t"\
+-            "psubusb   "MM"4, "MM"3 \n\t"\
+-            "pmaxub    "MM"3, "MM"2 \n\t"\
+-            MOVQ"      "MM"2, "MM"3 \n\t"\
+-            MOVQ"      "MM"2, "MM"4 \n\t" /* ABS(cur[x-refs-1+j] - cur[x+refs-1-j]) */\
+-            PSRL1(MM"3")                  /* ABS(cur[x-refs  +j] - cur[x+refs  -j]) */\
+-            PSRL2(MM"4")                  /* ABS(cur[x-refs+1+j] - cur[x+refs+1-j]) */\
+-            "punpcklbw "MM"7, "MM"2 \n\t"\
+-            "punpcklbw "MM"7, "MM"3 \n\t"\
+-            "punpcklbw "MM"7, "MM"4 \n\t"\
+-            "paddw     "MM"3, "MM"2 \n\t"\
+-            "paddw     "MM"4, "MM"2 \n\t" /* score */
+-
+-#define CHECK1 \
+-            MOVQ"      "MM"0, "MM"3 \n\t"\
+-            "pcmpgtw   "MM"2, "MM"3 \n\t" /* if(score < spatial_score) */\
+-            "pminsw    "MM"2, "MM"0 \n\t" /* spatial_score= score; */\
+-            MOVQ"      "MM"3, "MM"6 \n\t"\
+-            "pand      "MM"3, "MM"5 \n\t"\
+-            "pandn     "MM"1, "MM"3 \n\t"\
+-            "por       "MM"5, "MM"3 \n\t"\
+-            MOVQ"      "MM"3, "MM"1 \n\t" /* spatial_pred= (cur[x-refs+j] + cur[x+refs-j])>>1; */
+-
+-#define CHECK2 /* pretend not to have checked dir=2 if dir=1 was bad.\
+-                  hurts both quality and speed, but matches the C version. */\
+-            "paddw    "MANGLE(pw_1)", "MM"6 \n\t"\
+-            "psllw     $14,   "MM"6 \n\t"\
+-            "paddsw    "MM"6, "MM"2 \n\t"\
+-            MOVQ"      "MM"0, "MM"3 \n\t"\
+-            "pcmpgtw   "MM"2, "MM"3 \n\t"\
+-            "pminsw    "MM"2, "MM"0 \n\t"\
+-            "pand      "MM"3, "MM"5 \n\t"\
+-            "pandn     "MM"1, "MM"3 \n\t"\
+-            "por       "MM"5, "MM"3 \n\t"\
+-            MOVQ"      "MM"3, "MM"1 \n\t"
+-
+-#if defined(__MINGW32__) && defined(_WIN32) && !defined(_WIN64)
+-__attribute__((__force_align_arg_pointer__))
+-#endif
+-VLC_TARGET static void RENAME(yadif_filter_line)(uint8_t *dst,
+-                              uint8_t *prev, uint8_t *cur, uint8_t *next,
+-                              int w, int prefs, int mrefs, int parity, int mode)
+-{
+-    uint8_t tmpU[5*16];
+-    uint8_t *tmp= (uint8_t*)(((uintptr_t)(tmpU+15)) & ~15);
+-    int x;
+-
+-#define FILTER\
+-    for(x=0; x<w; x+=STEP){\
+-        __asm__ volatile(\
+-            "pxor      "MM"7, "MM"7 \n\t"\
+-            LOAD("(%[cur],%[mrefs])", MM"0") /* c = cur[x-refs] */\
+-            LOAD("(%[cur],%[prefs])", MM"1") /* e = cur[x+refs] */\
+-            LOAD("(%["prev2"])", MM"2") /* prev2[x] */\
+-            LOAD("(%["next2"])", MM"3") /* next2[x] */\
+-            MOVQ"      "MM"3, "MM"4 \n\t"\
+-            "paddw     "MM"2, "MM"3 \n\t"\
+-            "psraw     $1,    "MM"3 \n\t" /* d = (prev2[x] + next2[x])>>1 */\
+-            MOVQ"      "MM"0,   (%[tmp]) \n\t" /* c */\
+-            MOVQ"      "MM"3, 16(%[tmp]) \n\t" /* d */\
+-            MOVQ"      "MM"1, 32(%[tmp]) \n\t" /* e */\
+-            "psubw     "MM"4, "MM"2 \n\t"\
+-            PABS(      MM"4", MM"2") /* temporal_diff0 */\
+-            LOAD("(%[prev],%[mrefs])", MM"3") /* prev[x-refs] */\
+-            LOAD("(%[prev],%[prefs])", MM"4") /* prev[x+refs] */\
+-            "psubw     "MM"0, "MM"3 \n\t"\
+-            "psubw     "MM"1, "MM"4 \n\t"\
+-            PABS(      MM"5", MM"3")\
+-            PABS(      MM"5", MM"4")\
+-            "paddw     "MM"4, "MM"3 \n\t" /* temporal_diff1 */\
+-            "psrlw     $1,    "MM"2 \n\t"\
+-            "psrlw     $1,    "MM"3 \n\t"\
+-            "pmaxsw    "MM"3, "MM"2 \n\t"\
+-            LOAD("(%[next],%[mrefs])", MM"3") /* next[x-refs] */\
+-            LOAD("(%[next],%[prefs])", MM"4") /* next[x+refs] */\
+-            "psubw     "MM"0, "MM"3 \n\t"\
+-            "psubw     "MM"1, "MM"4 \n\t"\
+-            PABS(      MM"5", MM"3")\
+-            PABS(      MM"5", MM"4")\
+-            "paddw     "MM"4, "MM"3 \n\t" /* temporal_diff2 */\
+-            "psrlw     $1,    "MM"3 \n\t"\
+-            "pmaxsw    "MM"3, "MM"2 \n\t"\
+-            MOVQ"      "MM"2, 48(%[tmp]) \n\t" /* diff */\
+-\
+-            "paddw     "MM"0, "MM"1 \n\t"\
+-            "paddw     "MM"0, "MM"0 \n\t"\
+-            "psubw     "MM"1, "MM"0 \n\t"\
+-            "psrlw     $1,    "MM"1 \n\t" /* spatial_pred */\
+-            PABS(      MM"2", MM"0")      /* ABS(c-e) */\
+-\
+-            MOVQU" -1(%[cur],%[mrefs]), "MM"2 \n\t" /* cur[x-refs-1] */\
+-            MOVQU" -1(%[cur],%[prefs]), "MM"3 \n\t" /* cur[x+refs-1] */\
+-            MOVQ"      "MM"2, "MM"4 \n\t"\
+-            "psubusb   "MM"3, "MM"2 \n\t"\
+-            "psubusb   "MM"4, "MM"3 \n\t"\
+-            "pmaxub    "MM"3, "MM"2 \n\t"\
+-            PSHUF(MM"3", MM"2") \
+-            "punpcklbw "MM"7, "MM"2 \n\t" /* ABS(cur[x-refs-1] - cur[x+refs-1]) */\
+-            "punpcklbw "MM"7, "MM"3 \n\t" /* ABS(cur[x-refs+1] - cur[x+refs+1]) */\
+-            "paddw     "MM"2, "MM"0 \n\t"\
+-            "paddw     "MM"3, "MM"0 \n\t"\
+-            "psubw    "MANGLE(pw_1)", "MM"0 \n\t" /* spatial_score */\
+-\
+-            CHECK(-2,0)\
+-            CHECK1\
+-            CHECK(-3,1)\
+-            CHECK2\
+-            CHECK(0,-2)\
+-            CHECK1\
+-            CHECK(1,-3)\
+-            CHECK2\
+-\
+-            /* if(p->mode<2) ... */\
+-            MOVQ"    48(%[tmp]), "MM"6 \n\t" /* diff */\
+-            "cmpl      $2, %[mode] \n\t"\
+-            "jge       1f \n\t"\
+-            LOAD("(%["prev2"],%[mrefs],2)", MM"2") /* prev2[x-2*refs] */\
+-            LOAD("(%["next2"],%[mrefs],2)", MM"4") /* next2[x-2*refs] */\
+-            LOAD("(%["prev2"],%[prefs],2)", MM"3") /* prev2[x+2*refs] */\
+-            LOAD("(%["next2"],%[prefs],2)", MM"5") /* next2[x+2*refs] */\
+-            "paddw     "MM"4, "MM"2 \n\t"\
+-            "paddw     "MM"5, "MM"3 \n\t"\
+-            "psrlw     $1,    "MM"2 \n\t" /* b */\
+-            "psrlw     $1,    "MM"3 \n\t" /* f */\
+-            MOVQ"   (%[tmp]), "MM"4 \n\t" /* c */\
+-            MOVQ" 16(%[tmp]), "MM"5 \n\t" /* d */\
+-            MOVQ" 32(%[tmp]), "MM"7 \n\t" /* e */\
+-            "psubw     "MM"4, "MM"2 \n\t" /* b-c */\
+-            "psubw     "MM"7, "MM"3 \n\t" /* f-e */\
+-            MOVQ"      "MM"5, "MM"0 \n\t"\
+-            "psubw     "MM"4, "MM"5 \n\t" /* d-c */\
+-            "psubw     "MM"7, "MM"0 \n\t" /* d-e */\
+-            MOVQ"      "MM"2, "MM"4 \n\t"\
+-            "pminsw    "MM"3, "MM"2 \n\t"\
+-            "pmaxsw    "MM"4, "MM"3 \n\t"\
+-            "pmaxsw    "MM"5, "MM"2 \n\t"\
+-            "pminsw    "MM"5, "MM"3 \n\t"\
+-            "pmaxsw    "MM"0, "MM"2 \n\t" /* max */\
+-            "pminsw    "MM"0, "MM"3 \n\t" /* min */\
+-            "pxor      "MM"4, "MM"4 \n\t"\
+-            "pmaxsw    "MM"3, "MM"6 \n\t"\
+-            "psubw     "MM"2, "MM"4 \n\t" /* -max */\
+-            "pmaxsw    "MM"4, "MM"6 \n\t" /* diff= MAX3(diff, min, -max); */\
+-            "1: \n\t"\
+-\
+-            MOVQ" 16(%[tmp]), "MM"2 \n\t" /* d */\
+-            MOVQ"      "MM"2, "MM"3 \n\t"\
+-            "psubw     "MM"6, "MM"2 \n\t" /* d-diff */\
+-            "paddw     "MM"6, "MM"3 \n\t" /* d+diff */\
+-            "pmaxsw    "MM"2, "MM"1 \n\t"\
+-            "pminsw    "MM"3, "MM"1 \n\t" /* d = clip(spatial_pred, d-diff, d+diff); */\
+-            "packuswb  "MM"1, "MM"1 \n\t"\
+-\
+-            ::[prev] "r"(prev),\
+-             [cur]  "r"(cur),\
+-             [next] "r"(next),\
+-             [prefs]"r"((x86_reg)prefs),\
+-             [mrefs]"r"((x86_reg)mrefs),\
+-             MANGLEVARIABLES\
+-             [tmp]  "r"(tmp)\
+-        );\
+-        __asm__ volatile(MOV" "MM"1, %0" :"=m"(*dst));\
+-        dst += STEP;\
+-        prev+= STEP;\
+-        cur += STEP;\
+-        next+= STEP;\
+-    }
+-
+-    if (parity) {
+-#define prev2 "prev"
+-#define next2 "cur"
+-        FILTER
+-#undef prev2
+-#undef next2
+-    } else {
+-#define prev2 "cur"
+-#define next2 "next"
+-        FILTER
+-#undef prev2
+-#undef next2
+-    }
+-}
+-#undef STEP
+-#undef REGMM
+-#undef MM
+-#undef MOV
+-#undef MOVQ
+-#undef MOVQU
+-#undef PSHUF
+-#undef PSRL1
+-#undef PSRL2
+-#undef LOAD
+-#undef PABS
+-#undef CHECK
+-#undef CHECK1
+-#undef CHECK2
+-#undef FILTER
+-
