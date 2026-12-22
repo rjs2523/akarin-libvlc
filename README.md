@@ -45,6 +45,19 @@ The results are `out/<abi>/libvlc.so`. `audit.py` checks the license headers of 
 
 To use a modified `libvlc.so` in the app, replace `lib/<abi>/libvlc.so` in the APK, then align and sign the APK again with your own key.
 
+## bwdif deinterlacer (`libakarin_bwdif.so`)
+
+`bwdif/` holds the complete source of the app's separate `libakarin_bwdif.so`: GLSL ports of FFmpeg's `vf_bwdif.c` and `vf_yadif.c`.
+It is under the GNU LGPL version 2.1 or later (`COPYING.LGPL-2.1.txt`), and the original copyright notices are kept in the file. It is not part of libVLC.
+
+```sh
+cmake -S bwdif -B out/bwdif -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release
+cmake --build out/bwdif
+```
+
+The app uses NDK 27.3.13750724.
+
 ## License
 
 The library as a whole is under the GNU LGPL version 3 (it includes GMP, Nettle and live555).
@@ -62,5 +75,7 @@ AKARIN 안드로이드 앱이 쓰는 `libvlc.so`의 수정 소스와 빌드 스�
 - GPL인 VLC 모듈과 lua, realrtsp, zvbi를 뺐습니다.
 - `yadif.h`를 FFmpeg의 LGPL 코드를 바탕으로 바꿨습니다.
 - 기기의 하드웨어 H.264 인코더를 쓰는 LGPL 모듈 `mediacodec_enc`를 추가했습니다.
+
+`bwdif/`에는 앱의 별도 라이브러리 `libakarin_bwdif.so`(디인터레이스 셰이더)의 전체 소스가 있습니다. FFmpeg `vf_bwdif.c`와 `vf_yadif.c`의 파생물이며 LGPL 2.1 이상을 적용합니다.
 
 빌드 방법과 원본 커밋은 위 영어 설명과 같습니다. 라이브러리 전체에는 LGPL 3.0을 적용합니다.
